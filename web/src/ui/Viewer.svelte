@@ -59,11 +59,12 @@
     const look = editor.preview ? editor.onPhoto(editor.preview.recipe) : recipe
     const r = areaing && !editor.areasOn ? { ...look, areas: [] } : look
     const showAreas = areaing && editor.showAreas
+    const draft = drafting
     const v = makeView(r.geometry, editor.photo.width, editor.photo.height, W, H, scale, fitted ? 0.5 : cx, fitted ? 0.5 : cy, cropping)
     const id = requestAnimationFrame(() => {
       if (canvas.width !== W) canvas.width = W
       if (canvas.height !== H) canvas.height = H
-      e.render(r, v, ctx!.getCurrentTexture(), { background: BACK, showAreas })
+      e.render(r, v, ctx!.getCurrentTexture(), { background: BACK, showAreas, draft, keepGrain: true })
     })
     return () => cancelAnimationFrame(id)
   })
@@ -79,6 +80,17 @@
       e.render(r, v, ctxB!.getCurrentTexture(), { background: BACK, mode })
     })
     return () => cancelAnimationFrame(id)
+  })
+  // While something moves, slow parts are drawn coarser. The full picture follows right after.
+  const shape = $derived(JSON.stringify([recipe, zoom, cx, cy]))
+  let drafting = $state(false)
+  let shapeBefore = ''
+  $effect(() => {
+    const k = shape
+    if (shapeBefore && k !== shapeBefore) drafting = true
+    shapeBefore = k
+    const t = setTimeout(() => (drafting = false), 220)
+    return () => clearTimeout(t)
   })
   // The divider stops at the edges of the visible photo
   const edge = $derived(W ? Math.max(0, (W - size[0] * scale) / 2 / W) : 0)
@@ -190,6 +202,7 @@
 
   // ---- dodge and burn on the photo ----
   const areaing = $derived(editor.step === 'areas' && editor.mode === 'fine')
+  const flaring = $derived(editor.step === 'flare' && editor.mode === 'fine' && recipe.flare.on)
   const area = $derived(areaing ? (editor.recipe.areas[editor.area] ?? null) : null)
   const brushing = $derived(area?.kind === 'brush')
   // Any change to the areas, or coming back to them, shows them again
@@ -199,7 +212,7 @@
     editor.areasOn = true
   })
   const long = $derived(editor.photo ? Math.max(editor.photo.width, editor.photo.height) : 1)
-  const view = $derived(editor.photo && area ? makeView(recipe.geometry, editor.photo.width, editor.photo.height, W, H, scale, fitted ? 0.5 : cx, fitted ? 0.5 : cy) : null)
+  const view = $derived(editor.photo && (area || flaring) ? makeView(recipe.geometry, editor.photo.width, editor.photo.height, W, H, scale, fitted ? 0.5 : cx, fitted ? 0.5 : cy) : null)
   /** Screen points per share of the photo's long side */
   const perShare = $derived((long * scale) / dpr)
   /** Device pixels from the view centre -> position in the photo, in shares of its long side */
@@ -298,6 +311,33 @@
   function dotUp() {
     if (held) editor.commit()
     held = null
+  }
+
+  // ---- the light of the lens flare ----
+  /** Always reachable: a light outside the view is shown at its edge */
+  const sun = $derived.by(() => {
+    if (!flaring || !view) return null
+    const [x, y] = toScreen(recipe.flare.x, recipe.flare.y)
+    return { x: Math.min(W / dpr - 22, Math.max(22, x)), y: Math.min(H / dpr - 22, Math.max(22, y)) }
+  })
+  let sunFrom: { x: number; y: number; fx: number; fy: number } | null = null
+  function sunDown(e: PointerEvent) {
+    e.stopPropagation()
+    ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
+    const [x, y] = toPhoto(local(e).x, local(e).y)
+    sunFrom = { x, y, fx: recipe.flare.x, fy: recipe.flare.y }
+  }
+  function sunMove(e: PointerEvent) {
+    if (!sunFrom) return
+    const [x, y] = toPhoto(local(e).x, local(e).y)
+    const { width, height } = editor.photo!
+    const lim = (v: number, side: number) => Math.min(side + 0.35, Math.max(-0.35, v))
+    editor.recipe.flare.x = lim(sunFrom.fx + x - sunFrom.x, width / long)
+    editor.recipe.flare.y = lim(sunFrom.fy + y - sunFrom.y, height / long)
+  }
+  function sunUp() {
+    if (sunFrom) editor.commit()
+    sunFrom = null
   }
 
   const touches = new Map<number, { x: number; y: number }>()
@@ -459,6 +499,9 @@
       <span class="dot" class:main={d.id === 'm' || d.id === 'c'} title={d.label} style:left="{d.x}px" style:top="{d.y}px" onpointerdown={(e) => dotDown(e, d.id)} onpointermove={dotMove} onpointerup={dotUp} onpointercancel={dotUp}></span>
     {/each}
   {/if}
+  {#if sun && !split && !whole}
+    <span class="dot sun" title="Light" style:left="{sun.x}px" style:top="{sun.y}px" onpointerdown={sunDown} onpointermove={sunMove} onpointerup={sunUp} onpointercancel={sunUp}></span>
+  {/if}
   {#if brushing && (ring || editor.dragging === 'brush.size')}
     <span class="ring" style:left="{ring?.x ?? W / dpr / 2}px" style:top="{ring?.y ?? H / dpr / 2}px" style:width="{editor.brush.size * 2}px" style:height="{editor.brush.size * 2}px"></span>
   {/if}
@@ -493,6 +536,7 @@
   .dot { position: absolute; width: 44px; height: 44px; margin: -22px; touch-action: none; cursor: move }
   .dot::after { content: ''; position: absolute; inset: 14px; border-radius: 50%; background: #fff; box-shadow: 0 0 0 1.5px #0009 }
   .dot.main::after { background: #1e1e1e; box-shadow: 0 0 0 2px #fff, 0 0 0 3.5px #0009 }
+  .dot.sun::after { inset: 8px; background: none; border: 2px solid #fff; box-shadow: 0 0 0 1.5px #0009, inset 0 0 0 1.5px #0009 }
   .ring { position: absolute; border: 1.5px solid #fff; border-radius: 50%; transform: translate(-50%, -50%); pointer-events: none; box-shadow: 0 0 0 1px #0008, inset 0 0 0 1px #0008 }
   .box.picking, .box.picking:active { cursor: crosshair }
   canvas { display: block; width: 100%; height: 100% }

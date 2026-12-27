@@ -1,6 +1,7 @@
 /// <reference types="@webgpu/types" />
 import { buildLuts, toStops, whitePoint } from './curves'
 import { BrushMap, MAX_AREAS, shapeData, type BrushArea } from './areas'
+import { FlareMap } from './flare'
 import { croppedSize, makeView, mmPerPixel, type View } from './geometry'
 import { DISC_H, DISC_W, discTable, grainConstants, patternSeed, toHalf, speckLimit } from './grain'
 import { COLOURS, type ByColour, mixWeights, resolveStrength, type Recipe } from './recipe'
@@ -9,13 +10,16 @@ import mipCode from './shaders/mip.wgsl?raw'
 import renderCode from './shaders/render.wgsl?raw'
 
 const AUX_LONG = 2048
-const U_FLOATS = 120 + MAX_AREAS * 12
+const U_FLOATS = 128 + MAX_AREAS * 12
 /** OKLab chroma of a tint at full strength. */
 const CHROMA = 0.25
 /** Brightness weights for colour photos; B&W filters do not apply to them. */
 const LUMA = [0.3, 0.59, 0.11] as [number, number, number]
 /** Output pixel footprint as a Gaussian, in pixels. */
 const FOOT = 0.289
+/** Time a frame may spend on grain while dragging, in ms. */
+const GRAIN_BUDGET = 8
+const GRAIN_STEPS = [0.7, 0.5, 0.35, 0.25]
 
 export interface SourceImage {
   width: number
@@ -32,6 +36,10 @@ export interface RenderOptions {
   /** Tints dodged areas orange and burned ones blue */
   showAreas?: boolean
   offset?: [number, number]
+  /** Preview only: draws the grain once and keeps it until the grain or the view changes. */
+  keepGrain?: boolean
+  /** While something is being dragged: glow, flare and, on slower devices, new grain are drawn coarser. */
+  draft?: boolean
 }
 
 type AuxEntry = 'scene' | 'bright' | 'down' | 'blur' | 'gather' | 'mono' | 'spread' | 'local' | 'join' | 'tones' | 'shapes' | 'intact'
@@ -49,16 +57,22 @@ export class Engine {
   private lutBuf: GPUBuffer
   private renderModule: GPUShaderModule
   private renderLayout: GPUBindGroupLayout
-  private renderPipes = new Map<GPUTextureFormat, GPURenderPipeline>()
+  private renderPipes = new Map<string, GPURenderPipeline>()
+  private grainPipe: GPURenderPipeline
+  private grain?: { tex: GPUTexture; key: string }
+  /** Last measured time for full-size grain, in ms */
+  private grainMs = 0
   private auxLayout: GPUBindGroupLayout
   private auxPipes = {} as Record<AuxEntry, GPUComputePipeline>
   private mipPipe: GPURenderPipeline
   private base?: GPUTexture
+  private flare?: FlareMap
   private brush?: { map: BrushMap; tex: GPUTexture }
   private pyr?: GPUTexture
   private pool = new Map<string, GPUTexture>()
-  private auxKeys = { scene: '', bloom: '', local: '', shapes: '', intact: '' }
-  private auxSize: [number, number] = [0, 0]
+  /** Whole-image maps, in full and at half size for dragging */
+  private maps: { size: [number, number]; keys: Record<'scene' | 'bloom' | 'local' | 'shapes' | 'intact', string> }[] = []
+  private half = false
   width = 0
   height = 0
 
@@ -97,12 +111,18 @@ export class Engine {
     this.renderModule = device.createShaderModule({ code: renderCode })
     this.renderLayout = device.createBindGroupLayout({
       entries: [
-        { binding: 0, visibility: F, buffer: {} },
+        { binding: 0, visibility: F | GPUShaderStage.VERTEX, buffer: {} },
         { binding: 1, visibility: F, sampler: {} },
         ...[2, 3, 4, 5, 6].map((binding) => ({ binding, visibility: F, texture: {} })),
         { binding: 7, visibility: F, buffer: { type: 'read-only-storage' as const } },
-        ...[8, 9, 10].map((binding) => ({ binding, visibility: F, texture: {} })),
+        ...[8, 9, 10, 11].map((binding) => ({ binding, visibility: F, texture: {} })),
+        { binding: 12, visibility: F, texture: { viewDimension: '2d-array' as const } },
       ],
+    })
+    this.grainPipe = device.createRenderPipeline({
+      layout: device.createPipelineLayout({ bindGroupLayouts: [this.renderLayout] }),
+      vertex: { module: this.renderModule, entryPoint: 'vsGrain' },
+      fragment: { module: this.renderModule, entryPoint: 'fsGrain', targets: [{ format: 'rgba16float' }] },
     })
     this.auxLayout = device.createBindGroupLayout({
       entries: [
@@ -123,15 +143,16 @@ export class Engine {
     })
   }
 
-  private pipe(format: GPUTextureFormat): GPURenderPipeline {
-    let p = this.renderPipes.get(format)
+  private pipe(format: GPUTextureFormat, stored: boolean): GPURenderPipeline {
+    const key = `${format} ${stored}`
+    let p = this.renderPipes.get(key)
     if (!p) {
       p = this.device.createRenderPipeline({
         layout: this.device.createPipelineLayout({ bindGroupLayouts: [this.renderLayout] }),
-        vertex: { module: this.renderModule },
-        fragment: { module: this.renderModule, targets: [{ format }] },
+        vertex: { module: this.renderModule, entryPoint: 'vs' },
+        fragment: { module: this.renderModule, entryPoint: 'fs', targets: [{ format }], constants: { STORED: stored ? 1 : 0 } },
       })
-      this.renderPipes.set(format, p)
+      this.renderPipes.set(key, p)
     }
     return p
   }
@@ -190,16 +211,18 @@ export class Engine {
     this.height = h
     const k = AUX_LONG / Math.max(w, h)
     const round = (v: number) => Math.max(64, Math.round(v / 64) * 64)
-    this.auxSize = [round(w * k), round(h * k)]
+    this.maps = [1, 2].map((d) => ({ size: [round(w * k) / d, round(h * k) / d], keys: { scene: '', bloom: '', local: '', shapes: '', intact: '' } }))
     for (const t of this.pool.values()) t.destroy()
     this.pool.clear()
-    this.auxKeys = { scene: '', bloom: '', local: '', shapes: '', intact: '' }
   }
 
   // ---- whole-image maps ---------------------------------------------------
 
+  private get auxSize() { return this.maps[+this.half].size }
+  private get auxKeys() { return this.maps[+this.half].keys }
+
   private tex(name: string, level = 0): GPUTexture {
-    const key = `${name}@${level}`
+    const key = `${name}@${level}${this.half ? ' half' : ''}`
     let t = this.pool.get(key)
     if (!t) {
       t = this.device.createTexture({
@@ -354,6 +377,7 @@ export class Engine {
   render(recipe: Recipe, view: View, target: GPUTexture, opt: RenderOptions = {}): void {
     if (!this.base || !this.pyr) throw new Error('No photo loaded')
     const r = resolveStrength(recipe)
+    this.half = opt.draft ?? false
     const ev = 2 ** r.tone.exposure
     const t = r.mix.temperature
     const wbRaw = [2 ** (t * 0.6), 2 ** (-r.mix.tint * 0.4), 2 ** (-t * 0.6)]
@@ -361,13 +385,21 @@ export class Engine {
     const wb = wbRaw.map((v) => v * norm)
     const w = r.color.on ? LUMA : mixWeights(r.mix)
     this.updateAux(r, wb, w)
-    this.device.queue.writeBuffer(this.lutBuf, 0, buildLuts(r))
+    const luts = buildLuts(r)
+    this.device.queue.writeBuffer(this.lutBuf, 0, luts)
 
     const mm = mmPerPixel(r, this.width, this.height)
     const g = grainConstants(r.grain)
     const speck = speckLimit(r.grain.limit)
     const finest = 1 / (opt.exportScale ?? 1)
-    const foot = FOOT * Math.max(view.scale, opt.mode === 'grain' ? 0 : finest) * mm
+    // Grain sizes this look needs, in whole stops around the chosen one
+    const stored = (opt.keepGrain ?? false) && g.amount > 0
+    const sizes = luts.subarray(luts.length - 256)
+    const low = Math.floor(Math.min(...sizes) + 1e-3)
+    const layers = Math.max(1, Math.ceil(Math.max(...sizes) - 1e-3) - low + 1)
+    const fine = opt.draft && this.grainMs > GRAIN_BUDGET * 1.4 ? (GRAIN_STEPS.find((q) => q * q * this.grainMs <= GRAIN_BUDGET) ?? GRAIN_STEPS.at(-1)!) : 1
+    const cells = [target.width, target.height].map((v) => Math.max(1, Math.ceil(v * fine)))
+    const foot = FOOT * Math.max(view.scale / fine, opt.mode === 'grain' ? 0 : finest) * mm
     const lod = Math.log2(Math.max(view.scale, 1e-6))
     const eightBit = target.format.includes('8unorm')
     const tint = (hue: number) => {
@@ -375,6 +407,9 @@ export class Engine {
       const l = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
       return c.map((v) => v / l)
     }
+    const fl = r.flare
+    const flareTex = fl.on ? (this.flare ??= new FlareMap(this.device)).update(fl, this.width, this.height, opt.draft) : this.dummy
+    const sun = 2 ** fl.light
     const lookWhite = r.tone.whites > 0 ? whitePoint(r) : toStops(1)
     const brushes = r.areas.filter((a) => a.kind === 'brush' && a.strokes.length > 0) as BrushArea[]
     if (brushes.length) this.updateBrush(brushes)
@@ -414,32 +449,56 @@ export class Engine {
       graded ? 1 : 0, r.color.vibrance, 0, 0,
       shapes.count, brushes.length ? 1 : 0, opt.showAreas ? 1 : 0, 0,
       r.tone.whites, r.tone.blacks, Math.max(0, r.tone.exposure + toStops(1) - lookWhite), lookWhite,
+      sun * 2 ** (fl.warmth * 0.8) * wb[0], sun * wb[1], sun * 2 ** (-fl.warmth * 1.2) * wb[2], fl.on ? 1 : 0,
+      low, 0, target.width / cells[0], target.height / cells[1],
       ...shapes.data,
     ])
     this.device.queue.writeBuffer(this.uniforms, 0, data)
     const bloom = r.bloom.strength > 0 ? this.tex('bloomOut') : this.dummy
     const local = r.halation.strength > 0 || r.clarity.amount !== 0 ? this.tex('localOut') : this.dummy
     const enc = this.device.createCommandEncoder()
+    const none = this.dummy.createView({ dimension: '2d-array' })
+    const bind = (grain: GPUTextureView) => this.device.createBindGroup({
+      layout: this.renderLayout,
+      entries: [
+        { binding: 0, resource: { buffer: this.uniforms } },
+        { binding: 1, resource: this.samp },
+        ...[this.base!, this.pyr!, bloom, local, this.disc].map((x, i) => ({ binding: 2 + i, resource: x.createView() })),
+        { binding: 7, resource: { buffer: this.lutBuf } },
+        { binding: 8, resource: (brushes.length ? this.brush!.tex : this.dummy).createView() },
+        { binding: 9, resource: (r.tone.whites > 0 || r.tone.blacks > 0 ? this.tex('shapesOut') : this.dummy).createView() },
+        { binding: 10, resource: (r.tone.whites > 0 ? this.tex('intactOut') : this.dummy).createView() },
+        { binding: 11, resource: flareTex.createView() },
+        { binding: 12, resource: grain },
+      ],
+    })
+    let timed = 0
+    if (stored) {
+      // Everything the pattern itself depends on. Strength and tone are applied later.
+      const key = JSON.stringify([cells, view.m, view.t, mm, this.width, this.height, low, layers, foot, patternSeed(r.grain), g.radius, g.spread, g.radiusNorm, g.cover, g.band, g.softness, g.elongation, g.roughness, g.clumping, g.norm, r.color.on && r.color.grain > 0])
+      if (this.grain?.key !== key) {
+        const old = this.grain?.tex
+        if (!old || old.width !== cells[0] || old.height !== cells[1] || old.depthOrArrayLayers !== layers) {
+          old?.destroy()
+          this.grain = { key, tex: this.device.createTexture({ size: [cells[0], cells[1], layers], format: 'rgba16float', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING }) }
+        } else this.grain!.key = key
+        for (let l = 0; l < layers; l++) {
+          const p = enc.beginRenderPass({ colorAttachments: [{ view: this.grain!.tex.createView({ dimension: '2d', baseArrayLayer: l, arrayLayerCount: 1 }), loadOp: 'clear', storeOp: 'store' }] })
+          p.setPipeline(this.grainPipe)
+          p.setBindGroup(0, bind(none))
+          p.draw(3, 1, 0, l)
+          p.end()
+        }
+        if (fine === 1) timed = performance.now()
+      }
+    }
     const pass = enc.beginRenderPass({ colorAttachments: [{ view: target.createView(), loadOp: 'clear', storeOp: 'store' }] })
-    pass.setPipeline(this.pipe(target.format))
-    pass.setBindGroup(
-      0,
-      this.device.createBindGroup({
-        layout: this.renderLayout,
-        entries: [
-          { binding: 0, resource: { buffer: this.uniforms } },
-          { binding: 1, resource: this.samp },
-          ...[this.base, this.pyr, bloom, local, this.disc].map((x, i) => ({ binding: 2 + i, resource: x.createView() })),
-          { binding: 7, resource: { buffer: this.lutBuf } },
-          { binding: 8, resource: (brushes.length ? this.brush!.tex : this.dummy).createView() },
-          { binding: 9, resource: (r.tone.whites > 0 || r.tone.blacks > 0 ? this.tex('shapesOut') : this.dummy).createView() },
-          { binding: 10, resource: (r.tone.whites > 0 ? this.tex('intactOut') : this.dummy).createView() },
-        ],
-      }),
-    )
+    pass.setPipeline(this.pipe(target.format, stored))
+    pass.setBindGroup(0, bind(stored ? this.grain!.tex.createView({ dimension: '2d-array' }) : none))
     pass.draw(3)
     pass.end()
     this.device.queue.submit([enc.finish()])
+    if (timed) void this.device.queue.onSubmittedWorkDone().then(() => (this.grainMs = performance.now() - timed))
   }
 
   /** Renders to memory as RGBA floats, display encoded. */

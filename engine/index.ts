@@ -1,6 +1,7 @@
 export * from './recipe'
 export * from './curves'
 export * from './areas'
+export * from './flare'
 export * from './geometry'
 export * from './engine'
 export * from './grain'

@@ -5,6 +5,7 @@
   import { editor } from '../state.svelte'
   import Areas from './Areas.svelte'
   import ColourSwitch from './ColourSwitch.svelte'
+  import Flare from './Flare.svelte'
   import Presets from './Presets.svelte'
   import ResponseCurve from './ResponseCurve.svelte'
   import Slider from './Slider.svelte'
@@ -95,6 +96,8 @@
 {/if}
 
 {#if step.id === 'areas' && !quick}<Areas />{/if}
+
+{#if step.id === 'flare'}<Flare {quick} />{/if}
 
 {#if step.id === 'tint'}<Tint />{/if}
 

@@ -80,7 +80,7 @@ const byColour = (k: ColourName): Section => {
     more: [],
   }
 }
-export type StepId = 'presets' | 'tone' | 'areas' | 'mix' | 'detail' | 'glow' | 'grain' | 'tint' | 'finish' | 'crop'
+export type StepId = 'presets' | 'tone' | 'areas' | 'mix' | 'detail' | 'glow' | 'flare' | 'grain' | 'tint' | 'finish' | 'crop'
 export interface Step {
   id: StepId
   label: string
@@ -93,7 +93,7 @@ push.set = (r, v) => setPushPull(r, v)
 /** The order of work: look first, then light, colour response, detail, glow, grain, finish. */
 export const EXPOSURE = p('tone.exposure', 'Exposure', -3, 3, EV)
 /** Shown in Quick mode, in their usual step and under their usual name. Fine mode adds the rest. */
-const QUICK = new Set(['strength', 'tone.exposure', 'tone.whites', 'tone.blacks', 'print.slope', 'color.vibrance', 'color.saturation', 'mix.temperature', 'clarity.amount', 'bloom.strength', 'grain.amount', 'grain.size', 'tint.strength', 'tint.keepWhite', 'finish.vignette'])
+const QUICK = new Set(['strength', 'tone.exposure', 'tone.whites', 'tone.blacks', 'print.slope', 'color.vibrance', 'color.saturation', 'mix.temperature', 'clarity.amount', 'bloom.strength', 'flare.light', 'grain.amount', 'grain.size', 'tint.strength', 'tint.keepWhite', 'finish.vignette'])
 export const sectionsFor = (s: Step, r: Recipe): Section[] => {
   const fits = (c: Control) => !c.show || c.show(r)
   return s.sections.filter((q) => !q.show || q.show(r)).map((q) => ({ ...q, main: q.main.filter(fits), more: q.more.filter(fits) }))
@@ -134,6 +134,13 @@ export const STEPS: Step[] = [
     id: 'glow', label: 'Glow', sections: [
       { title: 'Bloom', main: [p('bloom.strength', 'Bloom', 0, 1), p('bloom.radius', 'Bloom radius', 0.002, 0.06, { digits: 1, unit: '% of photo' })], more: [p('bloom.threshold', 'Starts at brightness', 0, 1, { unit: '%' }), p('bloom.knee', 'Transition', 0, 0.5, { scale: 200 }), p('bloom.falloff', 'Spread', 0, 1)] },
       { title: 'Halation', main: [p('halation.strength', 'Halation', 0, 1), size('halation.radius', 'Halation radius', 30, 600)], more: [p('halation.threshold', 'Starts at brightness', 0.2, 1, { unit: '%' }), p('halation.falloff', 'Spread', 0, 1), { ...p('color.halation', 'Redness', 0, 1), show: inColour }] },
+    ],
+  },
+  {
+    id: 'flare', label: 'Lens flare', sections: [
+      { show: (r) => r.flare.on, main: [p('flare.light', 'Brightness', -10, 3, { scale: 1, step: 0.1, digits: 1, unit: ' stops', hint: '0 is the sun on a clear day.' }), p('flare.warmth', 'Warmth', -1, 1), p('flare.size', 'Size of the light', 0, 1, { hint: 'From a street lamp to the sun. Small lights give finer rays.' })], more: [] },
+      { title: 'Parts', show: (r) => r.flare.on, main: [p('flare.ghosts', 'Reflections', 0, 1), p('flare.star', 'Rays', 0, 1), p('flare.haze', 'Haze', 0, 1)], more: [] },
+      { title: 'Lens', show: (r) => r.flare.on, main: [p('flare.aperture', 'Aperture (f-number)', 2, 22, { scale: 1, step: 0.5, digits: 1, hint: 'Higher is more closed: longer rays, clear blade shapes. Lower: rounder, softer reflections.' }), p('flare.blades', 'Aperture blades', 5, 9, { scale: 1, step: 1, hint: 'Even numbers give as many rays, odd numbers twice as many.' }), p('flare.coating', 'Coating', 0, 1, { hint: '0 is bare glass, with the strongest reflections.' })], more: [] },
     ],
   },
   {

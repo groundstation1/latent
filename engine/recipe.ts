@@ -1,4 +1,5 @@
 import { parseAreas, type Area } from './areas'
+import { LENSES, neutralFlare, type Flare } from './flare'
 /** A recipe is the complete, portable description of an edit. No DOM, no GPU. */
 export const RECIPE_VERSION = 1
 
@@ -110,6 +111,8 @@ export interface Recipe {
   }
   /** Dodge and burn. Belongs to the photo, like the crop. */
   areas: Area[]
+  /** Lens flare. Also belongs to the photo. */
+  flare: Flare
   geometry: {
     angle: number // -45..45 degrees, straightening, positive turns the photo clockwise
     rotate: 0 | 1 | 2 | 3
@@ -180,6 +183,7 @@ export function neutralRecipe(): Recipe {
       paperBlack: 0,
     },
     areas: [],
+    flare: neutralFlare(),
     geometry: { rotate: 0, flip: false, angle: 0, crop: { x: 0, y: 0, w: 1, h: 1 }, keepGrainSize: false },
   }
 }
@@ -234,6 +238,8 @@ export function parseRecipe(json: unknown): Recipe {
   // The same for vibrance, the speck limit, recovery and straightening
   if (isObj(json.color)) json = { ...json, color: { vibrance: 0, ...json.color } }
   if (!isObj(json)) throw new Error('Recipe: not a recipe file')
+  if (json.flare === undefined) json = { ...json, flare: neutralFlare() }
+  if (!isObj(json)) throw new Error('Recipe: not a recipe file')
   if (isObj(json.tone)) json = { ...json, tone: { whites: 0, blacks: 0, ...json.tone } }
   if (!isObj(json)) throw new Error('Recipe: not a recipe file')
   if (isObj(json.geometry)) json = { ...json, geometry: { angle: 0, ...json.geometry } }
@@ -248,6 +254,9 @@ export function parseRecipe(json: unknown): Recipe {
   if (!(r.mix.filter in FILTERS)) throw new Error(`Recipe: unknown filter "${r.mix.filter}"`)
   if (![0, 1, 2, 3].includes(r.geometry.rotate)) throw new Error('Recipe: geometry.rotate must be 0 to 3')
   if (!['off', 'paper', 'one', 'two'].includes(r.tint.style)) throw new Error(`Recipe: unknown tint "${r.tint.style}"`)
+  const fl = r.flare
+  if (!Object.hasOwn(LENSES, fl.lens)) throw new Error(`Recipe: unknown lens "${fl.lens}"`)
+  if (fl.aperture < 1 || fl.aperture > 32 || fl.blades < 3 || fl.blades > 12) throw new Error('Recipe: flare aperture or blades are out of range')
   if (Math.abs(r.geometry.angle) > 45) throw new Error('Recipe: geometry.angle must be -45 to 45')
   const c = r.geometry.crop
   if (c.w <= 0 || c.h <= 0 || c.x < 0 || c.y < 0 || c.x + c.w > 1.0001 || c.y + c.h > 1.0001) throw new Error('Recipe: crop is outside the photo')

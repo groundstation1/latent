@@ -28,6 +28,7 @@ Light passes through the same stages as in analog photography, in the same order
 - Black and white with colour filters and brightness by colour, or full colour with hue, saturation and brightness by colour
 - Complete tone curve: film, print and free points
 - Recover whites and blacks, dodge and burn with brush, gradient and circle
+- Lens flare traced through real lens designs: reflections between the glass surfaces, rays from the aperture blades, and haze
 - Clarity, tints and two-tone, vignette, crop and straighten
 - 16-bit TIFF and PNG, JPEG, and an editable file with your original and all settings
 

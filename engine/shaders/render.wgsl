@@ -27,6 +27,8 @@ struct U {
   grade: vec4f,  // colour controls in use, vibrance
   area: vec4f,   // gradients and circles, brush in use, show areas
   rec: vec4f,    // recover whites, blacks, stops above the look's white, that white in stops
+  flare: vec4f,  // colour and brightness of the light, on
+  grid: vec4f,   // smallest stored grain size (stops), output pixels per stored grain pixel (zw)
   shapes: array<vec4f, 36>, // see shapeData() in areas.ts
 };
 @group(0) @binding(0) var<uniform> u: U;
@@ -40,6 +42,11 @@ struct U {
 @group(0) @binding(8) var brushT: texture_2d<f32>;
 @group(0) @binding(9) var shapeT: texture_2d<f32>;
 @group(0) @binding(10) var intactT: texture_2d<f32>;
+@group(0) @binding(11) var flareT: texture_2d<f32>;
+@group(0) @binding(12) var grainT: texture_2d_array<f32>;
+
+// Preview: grain comes from grainT, drawn once by fsGrain and kept until it or the view changes
+override STORED: bool = false;
 
 const O = 0.0018;
 const FILM_N = 2048u;
@@ -49,9 +56,8 @@ const CELL = 2.7;
 const GRAINS = 4u;
 const TAU = 6.2831853;
 
-@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
-  return vec4f(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 0.0, 1.0);
-}
+fn cover(i: u32) -> vec4f { return vec4f(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 0.0, 1.0); }
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { return cover(i); }
 
 fn curve(off: u32, n: u32, t: f32) -> f32 {
   let p = clamp(t, 0.0, 1.0) * f32(n - 1u);
@@ -232,13 +238,17 @@ fn field(p: vec2f, r: f32, foot: f32, seed: u32) -> vec3f {
   }
   return g * u.g2.w;
 }
+var<private> here: vec2f; // output pixel
+fn sized(p: vec2f, l: i32, foot: f32) -> vec3f {
+  if (STORED) { return textureSampleLevel(grainT, samp, here / u.grid.zw / vec2f(textureDimensions(grainT)), l - i32(u.grid.x), 0.0).rgb; }
+  return field(p, u.g0.x * exp2(f32(l)), foot, u32(u.misc.x) * 16u + 8u + u32(l + 2));
+}
 // Size changes with tone by cross-fading neighbouring sizes, so grains never stretch
 fn grainAt(p: vec2f, sizeStops: f32, foot: f32) -> vec3f {
   let l = floor(sizeStops); let f = sizeStops - l;
-  let seed = u32(u.misc.x) * 16u + 8u;
   var g = vec3f(0.0);
-  if (f < 0.999) { g += sqrt(1.0 - f) * field(p, u.g0.x * exp2(l), foot, seed + u32(i32(l) + 2)); }
-  if (f > 0.001) { g += sqrt(f) * field(p, u.g0.x * exp2(l + 1.0), foot, seed + u32(i32(l) + 3)); }
+  if (f < 0.999) { g += sqrt(1.0 - f) * sized(p, i32(l), foot); }
+  if (f > 0.001) { g += sqrt(f) * sized(p, i32(l) + 1, foot); }
   return g;
 }
 // Share of grain contrast that survives a blur of width s
@@ -461,7 +471,20 @@ fn dyed(rgb: vec3f) -> vec3f {
   return fromLab(vec3f(lab.x, lab.yz * lo));
 }
 
+struct Layer { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) size: i32 };
+@vertex fn vsGrain(@builtin(vertex_index) i: u32, @builtin(instance_index) layer: u32) -> Layer {
+  return Layer(cover(i), i32(u.grid.x) + i32(layer));
+}
+@fragment fn fsGrain(v: Layer) -> @location(0) vec4f {
+  let px = v.pos.xy * u.grid.zw;
+  let uv = vec2f(dot(u.m.xy, px), dot(u.m.zw, px)) + u.t.xy;
+  let rim = 4.0 * vec2f(length(u.m.xy), length(u.m.zw)) * max(u.grid.z, u.grid.w);
+  if (any(uv < -rim) || any(uv > 1.0 + rim)) { return vec4f(0.0); }
+  return vec4f(field(uv * u.t.zw, u.g0.x * exp2(f32(v.size)), u.g2.z, u32(u.misc.x) * 16u + 8u + u32(v.size + 2)), 0.0);
+}
+
 @fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+  here = pos.xy;
   let px = pos.xy + u.misc.zw;
   let uv = vec2f(dot(u.m.xy, px), dot(u.m.zw, px)) + u.t.xy;
   let mm = uv * u.t.zw;
@@ -488,6 +511,7 @@ fn dyed(rgb: vec3f) -> vec3f {
   c *= u.wb.rgb;
   if (u.rec.x + u.rec.y > 0.0) { c *= exp2(recovery(c, uv)); }
   if (u.mixw.w > 0.0) { c += (1.0 - hold) * u.mixw.w * spline(bloomT, uv).rgb; }
+  if (u.flare.w > 0.5) { c += u.flare.rgb * spline(flareT, uv).rgb; }
   var stops = 0.0;
   if (u.area.x + u.area.y > 0.0) { stops = areaStops(uv); c *= exp2(stops); }
   if (u.mode.x == 4.0) { return vec4f(c, 1.0); }

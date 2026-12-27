@@ -1,6 +1,7 @@
 import { COLOURS, decode, encode, Engine, makeView, mergeRecipe, neutralRecipe, PATH_UNIT, toHalf, type Recipe } from '../../engine'
 
 import { FILMS, filmStops, grainByTone, grainTexture, mismatch, toneAt } from './film'
+import { compareGhosts, reflectance } from './labflare'
 import { PRESETS } from './presets'
 
 /** Measures real GPU output against the quality rules of this project. */
@@ -519,6 +520,29 @@ async function run() {
       return [texture < 0.2 && worst < 0.15, `texture mismatch ${texture.toFixed(2)} (0 = identical); strength against film by tone: ${tones.map(([t, q]) => `${t}: ${pct(q)}`).join(', ')}`]
     })
   }
+  await test('Stored grain gives the same picture', async () => {
+    source(3000, 2000, (u, v) => 0.05 + 0.9 * u * (0.7 + 0.3 * v))
+    let worst = 0
+    let draft = 0
+    for (const [zoom, on] of [[0.3, false], [1, false], [1, true], [3, true]] as const) {
+      const r = grainy({ color: { on, grain: 0.6 }, geometry: { angle: 3 } })
+      r.grain.sizeCurve = [{ x: 0, y: 0.35 }, { x: 0.5, y: 0.5 }, { x: 1, y: 0.8 }]
+      const v = makeView(r.geometry, engine.width, engine.height, 700, 500, zoom, 0.48, 0.53)
+      const [a, b, c] = [await engine.renderFloat(r, v, 700, 500), await engine.renderFloat(r, v, 700, 500, { keepGrain: true }), await engine.renderFloat(r, v, 700, 500, { keepGrain: true, draft: true })]
+      for (let i = 0; i < a.length; i++) worst = Math.max(worst, Math.abs(a[i] - b[i]))
+      draft = Math.max(draft, Math.abs(mean(a) - mean(c)))
+    }
+    return [worst < 0.004 && draft < 0.004, `largest difference in any pixel ${(worst * 255).toFixed(2)} of 255; average brightness while dragging differs by ${(draft * 255).toFixed(2)} of 255`]
+  })
+  await test('Lens flare ghosts match a second calculation', async () => {
+    const bare = reflectance(1, 1, 1.5, 0.55, 0.55, 0)
+    const coated = reflectance(1, 1, 1.5, 0.55, 0.55, 1)
+    const g = await compareGhosts(engine.device)
+    const light = g.map((c) => Math.abs(c.light - 1)).sort((a, b) => a - b)
+    const place = Math.max(...g.map((c) => c.place))
+    const ok = Math.abs(bare - 0.04) < 1e-4 && Math.abs(coated - 0.0141) < 2e-4
+    return [ok && g.length > 20 && light[light.length >> 1] < 0.03 && light.at(-1)! < 0.1 && place < 0.25, `${g.length} ghosts: light off by ${pct(light[light.length >> 1])} (typical), ${pct(light.at(-1)!)} (worst); place off by at most ${place.toFixed(3)} mm on film; bare glass reflects ${pct(bare)}, coated ${pct(coated)}`]
+  })
   await test('Speed', async () => {
     source(4243, 2829, (u) => u)
     const r = grainy({ bloom: { strength: 0.3 }, halation: { strength: 0.3 }, clarity: { amount: 0.4 }, tone: { whites: 0.5, blacks: 0.5 }, grain: { size: 22 } })
@@ -550,5 +574,5 @@ async function run() {
   document.querySelector('#status')!.textContent = failed ? `Finished: ${failed} of ${results.length} checks failed.` : `Finished: all ${results.length} checks passed.`
   return results
 }
-Object.assign(window, { lab: { engine, source, shot, calibrate, run, std, mean, errors } })
+Object.assign(window, { lab: { compareGhosts, engine, source, shot, calibrate, run, std, mean, errors } })
 if (!location.search.includes('manual')) await run()

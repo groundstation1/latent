@@ -125,6 +125,7 @@ class Editor {
       const r = start ? structuredClone(start.recipe) : this.plain()
       r.geometry = neutralRecipe().geometry
       r.areas = []
+      r.flare = neutralRecipe().flare
       Object.assign(r.tone, { exposure: 0, whites: 0, blacks: 0 })
       r.grain.seed = 1 + (([...name].reduce((a, c) => (a * 31 + c.charCodeAt(0)) | 0, file?.size ?? 7) >>> 0) % 999)
       this.recipe = r
@@ -200,7 +201,7 @@ class Editor {
   /** The look from the preset, the framing and light corrections from this photo. */
   onPhoto(look: Recipe): Recipe {
     const r = this.plain()
-    return mergeRecipe(look, { geometry: r.geometry, areas: r.areas, color: { on: r.color.on }, tone: { exposure: r.tone.exposure, whites: r.tone.whites, blacks: r.tone.blacks }, mix: { temperature: r.mix.temperature, tint: r.mix.tint }, grain: { seed: r.grain.seed } })
+    return mergeRecipe(look, { geometry: r.geometry, areas: r.areas, flare: r.flare, color: { on: r.color.on }, tone: { exposure: r.tone.exposure, whites: r.tone.whites, blacks: r.tone.blacks }, mix: { temperature: r.mix.temperature, tint: r.mix.tint }, grain: { seed: r.grain.seed } })
   }
   applyPreset = (p: Preset): void => {
     this.preview = null
@@ -222,6 +223,7 @@ class Editor {
       const recipe = this.plain()
       recipe.geometry = neutralRecipe().geometry
       recipe.areas = []
+      recipe.flare = neutralRecipe().flare
       Object.assign(recipe.tone, { exposure: 0, whites: 0, blacks: 0 })
       const p = { id: crypto.randomUUID(), name, recipe }
       await db.savePreset(p)
@@ -244,7 +246,7 @@ class Editor {
       } catch {
         throw new Error('This is not a preset file.')
       }
-      const p = { id: crypto.randomUUID(), name: typeof json.name === 'string' ? json.name.slice(0, 40) : file.name.replace(/\..*$/, ''), recipe: { ...parseRecipe(json.recipe), areas: [] } }
+      const p = { id: crypto.randomUUID(), name: typeof json.name === 'string' ? json.name.slice(0, 40) : file.name.replace(/\..*$/, ''), recipe: { ...parseRecipe(json.recipe), areas: [], flare: neutralRecipe().flare } }
       await db.savePreset(p)
       this.userPresets = [...this.userPresets, p]
       this.applyPreset({ ...p, note: '' })
